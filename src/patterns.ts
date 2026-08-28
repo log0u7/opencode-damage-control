@@ -495,11 +495,31 @@ export function expandHome(p: string): string {
 }
 
 /**
+ * Segment-boundary matching for directory patterns (entries ending with `/`).
+ * The directory must appear as a whole path segment, so `out/` matches
+ * `/proj/out/x` and `out/x`, but not `/home/logout/x` (where `out` is only
+ * a substring of the `logout` segment).
+ * Both the raw (`~/x`) and `$HOME`-expanded forms of the pattern are tested,
+ * so entries whose tilde form appears verbatim in the value still match.
+ */
+function dirPatternMatches(value: string, protPath: string, home: string): boolean {
+  const forms = [protPath.replace('~', home), protPath].map((p) => p.replace(/\/+$/, ''))
+  const before = '(?:^|[\\s\'"=,:;()\\[\\]<>|/])'
+  const after = '(?:/|[\\s\'"=,:;()\\[\\]<>|]|$)'
+  return forms.some((dir) => {
+    if (!dir) return false
+    const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(before + escaped + after).test(value)
+  })
+}
+
+/**
  * Check if a file path is protected. Returns the matching ProtectedPath or null.
  *
  * Matching strategy:
  *   1. Glob patterns (contain `*`): match against the basename of `filePath`
- *   2. Directory patterns (end with `/`): check if `filePath` starts with or contains the dir
+ *   2. Directory patterns (end with `/`): match on path-segment boundaries only
+ *      (`out/` matches `/proj/out/x` but not `/home/logout/x`)
  *   3. Literal patterns: substring match against the full path
  *
  * For all strategies, `~` is expanded to $HOME before matching.
@@ -516,9 +536,12 @@ export function checkPathProtection(filePath: string, protectedPaths: ProtectedP
       continue
     }
 
-    // Non-glob: expand home and do prefix/substring matching
+    // Non-glob: expand home, then segment-boundary (directory) or
+    // prefix/substring (literal) matching
     const expandedPath = p.path.replace('~', home)
-    if (filePath.includes(expandedPath) || filePath.includes(p.path)) {
+    if (p.path.endsWith('/')) {
+      if (dirPatternMatches(filePath, p.path, home)) return p
+    } else if (filePath.includes(expandedPath) || filePath.includes(p.path)) {
       return p
     }
   }
@@ -580,6 +603,8 @@ const SHELL_DELETE_OPS = [
  * Check if a path reference appears in the command. Expands `~` and checks
  * both the raw and expanded forms. For glob-pattern protected paths,
  * extracts all path-like tokens from the command and matches basenames.
+ * For directory patterns, matches on path-segment boundaries within the
+ * command tokens, so `~/logout/x` does not match `out/`.
  */
 function commandReferencesPath(command: string, protPath: string): boolean {
   const home = process.env.HOME || ''
@@ -596,6 +621,13 @@ function commandReferencesPath(command: string, protPath: string): boolean {
   }
 
   const expanded = protPath.replace('~', home)
+  if (protPath.endsWith('/')) {
+    // Directory pattern: segment-boundary match against the whole command,
+    // so `of=/etc/file` matches `/etc/` while `~/logout/x` does not match `out/`
+    return dirPatternMatches(command, protPath, home)
+  }
+
+  // Literal entry: substring match against the whole command
   return command.includes(expanded) || command.includes(protPath)
 }
 

@@ -436,6 +436,61 @@ describe('checkPathProtection', () => {
     }
   })
 
+  describe('directory patterns: segment-boundary matching (no substring false positives)', () => {
+    const dirOnly = (path: string): ProtectedPath[] => [{ path, level: 'readOnly' }]
+
+    describe('built-in rules must not fire on colliding directory names', () => {
+      const falsePositives: [string, string][] = [
+        // 'logout/' contains 'out/' as a substring but is a different segment
+        ['/home/logout/.local/share/opencode/plans/plan.md', 'out/'],
+        ['/home/logout/projets/worms/.opencode/plans/plan.md', 'out/'],
+        // other colliding real-world directory names
+        ['/project/distance/data.bin', 'dist/'],
+        ['/project/builders/index.ts', 'build/'],
+        ['/project/convenience/helpers.py', 'venv/'],
+        ['/srv/tarballs/archive.tgz', 'target/'],
+      ]
+
+      for (const [filePath, protPath] of falsePositives) {
+        it(`should not match ${protPath} for ${filePath}`, () => {
+          assert.equal(checkPathProtection(filePath, dirOnly(protPath)), null)
+        })
+      }
+
+      it('should not match built-in out/ for a logout home directory', () => {
+        assert.equal(
+          checkPathProtection('/home/logout/.local/share/opencode/plans/plan.md', DEFAULT_PROTECTED_PATHS),
+          null,
+        )
+      })
+    })
+
+    describe('true positives must keep matching', () => {
+      const truePositives: [string, string][] = [
+        ['/project/out/server.js', 'out/'],
+        ['out/server.js', 'out/'],
+        ['out', 'out/'],
+        ['out/', 'out/'],
+        ['/deep/nested/out/a/b/c.js', 'out/'],
+        ['/project/dist/index.js', 'dist/'],
+      ]
+
+      for (const [filePath, protPath] of truePositives) {
+        it(`should match ${protPath} for ${filePath}`, () => {
+          const result = checkPathProtection(filePath, dirOnly(protPath))
+          assert.ok(result, `Expected protection for "${filePath}" via "${protPath}"`)
+        })
+      }
+    })
+
+    it('should match multi-segment directory patterns', () => {
+      const result = checkPathProtection('/home/user/.config/opencode/state.json', [
+        { path: '.config/opencode/', level: 'readOnly' },
+      ])
+      assert.ok(result)
+    })
+  })
+
   describe('noDelete paths', () => {
     const noDeletePaths: string[] = [
       '~/.claude/config.json',
@@ -657,6 +712,28 @@ describe('isShellDelete', () => {
 
   it('should return false when path is not in command', () => {
     assert.equal(isShellDelete('rm /tmp/junk', '.gitignore'), false)
+  })
+
+  describe('directory patterns: segment-boundary matching in commands', () => {
+    it('should not flag writes under a colliding directory name', () => {
+      assert.equal(isShellWrite('echo x > /home/logout/notes.txt', 'out/'), false)
+    })
+
+    it('should not flag deletes under a colliding directory name', () => {
+      assert.equal(isShellDelete('rm -rf /home/logout/notes', 'out/'), false)
+    })
+
+    it('should flag writes into the protected directory (relative)', () => {
+      assert.equal(isShellWrite('echo x > out/result.txt', 'out/'), true)
+    })
+
+    it('should flag deletes of the protected directory itself', () => {
+      assert.equal(isShellDelete('rm -rf out/', 'out/'), true)
+    })
+
+    it('should flag deletes inside the protected directory', () => {
+      assert.equal(isShellDelete('rm -rf /project/out/cache', 'out/'), true)
+    })
   })
 })
 
