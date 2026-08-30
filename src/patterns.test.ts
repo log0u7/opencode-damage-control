@@ -8,6 +8,9 @@ import {
   isShellDelete,
   checkShellPathViolation,
   unwrapShellCommand,
+  shellWriteTargets,
+  shellDeleteTargets,
+  tokenizeCommand,
   DEFAULT_PATTERNS,
   DEFAULT_PROTECTED_PATHS,
   type Pattern,
@@ -1184,5 +1187,170 @@ describe('protection level priority', () => {
     const result = checkPathProtection('/etc/hosts', DEFAULT_PROTECTED_PATHS)
     assert.ok(result)
     assert.equal(result.level, 'readOnly')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Command tokenization and write/delete target extraction
+// ---------------------------------------------------------------------------
+
+describe('tokenizeCommand', () => {
+  it('should split words, operators and quoted strings', () => {
+    assert.deepEqual(tokenizeCommand('echo "a b" > file'), ['echo', 'a b', '>', 'file'])
+  })
+
+  it('should emit redirect digits and operators as separate tokens', () => {
+    assert.deepEqual(tokenizeCommand('cmd 2>/dev/null'), ['cmd', '2', '>', '/dev/null'])
+  })
+
+  it('should split compound commands on separators', () => {
+    assert.deepEqual(tokenizeCommand('a && b | c; d'), ['a', '&&', 'b', '|', 'c', ';', 'd'])
+  })
+})
+
+describe('shellWriteTargets', () => {
+  it('should extract redirect targets only', () => {
+    assert.deepEqual(shellWriteTargets('kustomize build --enable-helm > /tmp/kb.yaml'), ['/tmp/kb.yaml'])
+  })
+
+  it('should extract append targets from >>', () => {
+    assert.deepEqual(shellWriteTargets('echo hi >> build/out.log'), ['build/out.log'])
+  })
+
+  it('should extract tee files but not pipe inputs', () => {
+    const t = shellWriteTargets('kustomize build | tee /tmp/kb.yaml >/dev/null')
+    assert.ok(t.includes('/tmp/kb.yaml'))
+    assert.ok(!t.some((x) => x.includes('build')))
+  })
+
+  it('should extract dd of= but not if=', () => {
+    const t = shellWriteTargets('dd if=/dev/zero of=/etc/file bs=1M')
+    assert.deepEqual(t, ['/etc/file'])
+  })
+
+  it('should extract sed -i file operands but not the script expression', () => {
+    const t = shellWriteTargets('sed -i "s/build/x/" /tmp/profile')
+    assert.deepEqual(t, ['/tmp/profile'])
+  })
+
+  it('should extract cp/mv/chmod operands', () => {
+    assert.deepEqual(shellWriteTargets('cp a.py b.py'), ['a.py', 'b.py'])
+    assert.deepEqual(shellWriteTargets('mv a.bin build'), ['a.bin', 'build'])
+    assert.ok(shellWriteTargets('chmod 644 ~/.bashrc').includes('~/.bashrc'))
+  })
+
+  it('should return no targets for read-only commands', () => {
+    assert.deepEqual(shellWriteTargets('grep -r pattern /usr/share/doc | head -5'), [])
+    assert.deepEqual(shellWriteTargets('ls -la /home/x/dist/'), [])
+    assert.deepEqual(shellWriteTargets('cargo build --release'), [])
+  })
+})
+
+describe('shellDeleteTargets', () => {
+  it('should extract rm operands including bare relative names', () => {
+    assert.deepEqual(shellDeleteTargets('rm -rf build/out'), ['build/out'])
+    assert.deepEqual(shellDeleteTargets('rm -rf build'), ['build'])
+  })
+
+  it('should stop at segment boundaries', () => {
+    assert.deepEqual(shellDeleteTargets('rm -rf /tmp/a && echo build'), ['/tmp/a'])
+  })
+
+  it('should return no targets without delete commands', () => {
+    assert.deepEqual(shellDeleteTargets('kustomize build'), [])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// False positives: protected directory patterns vs subcommand/variable words
+// ---------------------------------------------------------------------------
+
+describe('shell path protection false positives (target extraction)', () => {
+  const falsePositives: [string, string][] = [
+    // `build` is a subcommand, not a path
+    ['kustomize build --enable-helm > /tmp/opencode/kb.yaml', 'build/'],
+    ['kustomize build --enable-helm --output /tmp/opencode/kb.yaml', 'build/'],
+    ['kustomize build --enable-helm | tee /tmp/opencode/kb.yaml >/dev/null', 'build/'],
+    ['cargo build --release', 'build/'],
+    ['bash /tmp/opencode/kb.sh', 'build/'],
+    // `dist` only appears in a read argument
+    ['ls /home/x/dist/ | head -3', 'dist/'],
+    // a stderr redirect elsewhere must not make a read look like a write
+    ['ls /home/x/dist/ ; cat /etc/hosts 2>/dev/null', 'dist/'],
+    // reading /usr with an unrelated redirect
+    ['grep -r something /usr/share/doc | head -5 > /tmp/o.txt', '/usr/'],
+    // `venv` only appears inside a script expression / variable name
+    ['sed -i "s|const venv = 1|X|" /tmp/opencode/f.mjs', '.venv/'],
+  ]
+
+  for (const [command, protPath] of falsePositives) {
+    it(`should allow: ${command} (prot: ${protPath})`, () => {
+      assert.equal(isShellWrite(command, protPath), false)
+      assert.equal(isShellDelete(command, protPath), false)
+    })
+  }
+
+  it('should allow editing a kubeconfig copy under /tmp (noDelete level)', () => {
+    const violation = checkShellPathViolation('sed -i "s/6443/6444/" /tmp/opencode/kubeconfig', [
+      { path: 'kubeconfig', level: 'noDelete' },
+    ])
+    assert.equal(violation, null)
+  })
+
+  it('should still allow reading a kubeconfig copy path (noDelete level)', () => {
+    const violation = checkShellPathViolation('grep cluster /tmp/opencode/kubeconfig', [
+      { path: 'kubeconfig', level: 'noDelete' },
+    ])
+    assert.equal(violation, null)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Protections preserved with target extraction
+// ---------------------------------------------------------------------------
+
+describe('shell path protection (protections preserved)', () => {
+  const writes: [string, string][] = [
+    ['echo hi > build/x.js', 'build/'],
+    ['mv a.bin build', 'build/'],
+    ['dd if=/dev/zero of=build/x', 'build/'],
+    ['tee build/x < in.txt', 'build/'],
+    ['sed -i "s/a/b/" build/x.js', 'build/'],
+    ['cp app.py .venv/bin/x.sh', '.venv/'],
+    ['chmod 644 ~/.bashrc', '~/.bashrc'],
+    ['echo "x" >> /project/package-lock.json', 'package-lock.json'],
+  ]
+
+  for (const [command, protPath] of writes) {
+    it(`should still block write: ${command} (${protPath})`, () => {
+      assert.equal(isShellWrite(command, protPath), true)
+    })
+  }
+
+  const deletes: [string, string][] = [
+    ['rm -rf build/out', 'build/'],
+    ['rm -rf build', 'build/'],
+    ['rm kubeconfig', 'kubeconfig'],
+    ['unlink build/x.js', 'build/'],
+  ]
+
+  for (const [command, protPath] of deletes) {
+    it(`should still block delete: ${command} (${protPath})`, () => {
+      assert.equal(isShellDelete(command, protPath), true)
+    })
+  }
+
+  it('should keep zeroAccess on any mention of the path', () => {
+    const violation = checkShellPathViolation('cat ~/.ssh/id_rsa', [{ path: '~/.ssh', level: 'zeroAccess' }])
+    assert.ok(violation)
+    assert.equal(violation!.operation, 'access')
+  })
+
+  it('should block deleting a kubeconfig copy (noDelete level)', () => {
+    const violation = checkShellPathViolation('rm /tmp/opencode/kubeconfig', [
+      { path: 'kubeconfig', level: 'noDelete' },
+    ])
+    assert.ok(violation)
+    assert.equal(violation!.operation, 'delete')
   })
 })

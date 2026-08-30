@@ -254,7 +254,10 @@ export const DEFAULT_PROTECTED_PATHS: ProtectedPath[] = [
   { path: '*serviceAccount*.json', level: 'zeroAccess' },
   { path: '*service-account*.json', level: 'zeroAccess' },
   { path: 'serviceAccountKey.json', level: 'zeroAccess' },
-  { path: 'kubeconfig', level: 'zeroAccess' },
+  // Bare "kubeconfig" files (exported copies outside ~/.kube): block deletion
+  // but allow in-place edits on copies (e.g. sed -i on a /tmp copy). The real
+  // directory ~/.kube above stays zeroAccess.
+  { path: 'kubeconfig', level: 'noDelete' },
   { path: '*-secret.yaml', level: 'zeroAccess' },
   { path: 'secrets.yaml', level: 'zeroAccess' },
   { path: '.vercel/', level: 'zeroAccess' },
@@ -557,51 +560,197 @@ export function checkPathProtection(filePath: string, protectedPaths: ProtectedP
 // on bash/shell tool invocations.
 // ---------------------------------------------------------------------------
 
-/** Patterns that indicate a shell command writes/modifies files */
-const SHELL_WRITE_OPS = [
-  /(?:^|[;&|]\s*)(?:>|>>)\s*/,                          // redirect: > file, >> file
-  /\btee\s+(?:-a\s+)?/,                                 // tee file, tee -a file
-  /\bsed\s+(-[^\s]*\s+)*-i/,                            // sed -i (in-place edit)
-  /\bsed\s+--in-place/,                                 // sed --in-place
-  /\bcp\s+/,                                             // cp (copy to target)
-  /\bmv\s+/,                                             // mv (rename/move = write target)
-  /\bchmod\s+/,                                          // chmod (modify perms)
-  /\bchown\s+/,                                          // chown (modify owner)
-  /\bln\s+/,                                             // ln (create link)
-  /\binstall\s+/,                                        // install (copy + set perms)
-  /\bpatch\s+/,                                          // patch (modify file)
-  /\btruncate\s+/,                                       // truncate (modify file)
-  /\bdd\s+/,                                             // dd (write to target)
-  /\btouch\s+/,                                          // touch (create/modify timestamp)
-  /\bmkdir\s+/,                                          // mkdir (create dir)
-  /\becho\s+.*(?:>|>>)\s*/,                              // echo ... > file
-  /\bprintf\s+.*(?:>|>>)\s*/,                            // printf ... > file
-  /\bcat\s+.*(?:>|>>)\s*/,                               // cat ... > file (writing, not reading)
-  // Windows write operations
-  /\bcopy\s+/i,                                           // copy (Windows)
-  /\bxcopy\s+/i,                                          // xcopy (Windows)
-  /\brobocopy\s+/i,                                       // robocopy (Windows)
-  /\bmove\s+/i,                                            // move (Windows)
-  /\bren\s+/i,                                             // ren (Windows rename)
-  /\bicacls\s+/i,                                          // icacls (Windows ACL)
-  /\battrib\s+/i,                                          // attrib (Windows attributes)
-]
+// ---------------------------------------------------------------------------
+// Shell command tokenizer and write/delete target extraction
+// ---------------------------------------------------------------------------
+// Protection enforcement must only consider the paths a command actually
+// writes or deletes, not arbitrary words in the command text. Otherwise a
+// subcommand like `kustomize build` or a variable named `venv` anywhere in a
+// compound command trips directory patterns such as `build/` or `venv/`.
+// ---------------------------------------------------------------------------
 
-/** Patterns that indicate a shell command deletes files */
-const SHELL_DELETE_OPS = [
-  /\brm\s+/,                                             // rm
-  /\bunlink\s+/,                                         // unlink
-  /\brmdir\s+/,                                          // rmdir
-  /\bshred\s+/,                                          // shred (secure delete)
-  // Windows delete operations
-  /\bdel\s+/i,                                            // del (Windows)
-  /\brd\s+/i,                                             // rd (Windows)
-  /\berase\s+/i,                                          // erase (Windows)
-]
+/** Commands whose (non-flag) operands are write destinations. */
+const WRITE_COMMANDS = new Set([
+  'tee',
+  'dd', // operands include of=TARGET
+  'cp',
+  'mv',
+  'install',
+  'ln',
+  'touch',
+  'mkdir',
+  'chmod',
+  'chown',
+  'patch',
+  'truncate',
+  // Windows
+  'copy',
+  'xcopy',
+  'robocopy',
+  'move',
+  'ren',
+  'icacls',
+  'attrib',
+])
+
+/** Commands whose (non-flag) operands are delete targets. */
+const DELETE_COMMANDS = new Set([
+  'rm',
+  'unlink',
+  'rmdir',
+  'shred',
+  // Windows
+  'del',
+  'rd',
+  'erase',
+])
+
+/** Tokens that separate pipeline/compound-command segments. */
+const SEGMENT_BREAKS = new Set([';', '|', '&', '&&', '||', '(', ')', '<', '<<'])
+
+/**
+ * Split a shell command into rough argument tokens. Quotes are stripped and
+ * their content kept as a single token; operators (`>`, `>>`, `;`, `|`, `&`,
+ * `&&`, `||`, `<`, parentheses) become standalone tokens so the target
+ * extractor can locate redirect destinations and command boundaries.
+ * This is intentionally approximate: it only needs to be reliable for
+ * identifying path-shaped operands, not for full shell parsing.
+ */
+export function tokenizeCommand(command: string): string[] {
+  const re = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|&&|\|\||[;&|<>()]|[^\s;&|<>()]+)/g
+  const tokens: string[] = []
+  for (const raw of command.match(re) ?? []) {
+    if (/^["']/.test(raw)) tokens.push(raw.slice(1, -1))
+    else tokens.push(raw)
+  }
+  return tokens
+}
+
+function isFlag(token: string): boolean {
+  return token.startsWith('-') && token !== '-'
+}
+
+/**
+ * Extract the paths a command writes to. Covers redirection targets (`>`,
+ * `>>`, `2>`, `&>`), `tee` files, `dd of=`, and the operands of commands
+ * whose arguments are write destinations (cp, mv, install, ln, touch, mkdir,
+ * chmod, chown, patch, truncate, sed -i, Windows copy/move/...).
+ */
+export function shellWriteTargets(command: string): string[] {
+  const tokens = tokenizeCommand(command)
+  const targets: string[] = []
+  let collect = false
+  let sedInPlace = false
+  let sedSkippedScript = false
+  let ddMode = false
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+
+    if (SEGMENT_BREAKS.has(token)) {
+      collect = false
+      sedInPlace = false
+      sedSkippedScript = false
+      ddMode = false
+      continue
+    }
+
+    // Redirection: the next token is the destination file. fd-number prefixes
+    // (`2>`, `&>`) tokenize as a bare number/`&` token directly before `>`.
+    // `>>` tokenizes as two consecutive `>` tokens: skip the first so the
+    // append target is not swallowed by the intermediate token.
+    if (token === '>') {
+      const next = tokens[i + 1]
+      if (next === '>') continue
+      if (next && !SEGMENT_BREAKS.has(next)) targets.push(next)
+      collect = false
+      sedInPlace = false
+      sedSkippedScript = false
+      ddMode = false
+      continue
+    }
+
+    const lower = token.toLowerCase()
+    if (lower === 'sed') {
+      sedInPlace = true
+      continue
+    }
+    if (sedInPlace && (token === '-i' || token === '--in-place' || /^-i[a-z.]/.test(token))) {
+      collect = true
+      sedSkippedScript = false
+      continue
+    }
+    if (lower === 'dd') {
+      ddMode = true
+      collect = true
+      continue
+    }
+
+    if (WRITE_COMMANDS.has(lower)) {
+      collect = true
+      continue
+    }
+
+    if (collect) {
+      if (isFlag(token)) continue
+      if (ddMode) {
+        // dd: only of= operands are write destinations (if= is a source)
+        if (token.startsWith('of=')) targets.push(token.slice(3))
+        continue
+      }
+      if (sedInPlace && !sedSkippedScript) {
+        // First non-flag operand of `sed -i` is the script expression, not a file
+        sedSkippedScript = true
+        continue
+      }
+      targets.push(token)
+    }
+  }
+  return targets
+}
+
+/**
+ * Extract the paths a command deletes. All non-flag operands of delete
+ * commands count, including bare relative names (`rm -rf build`), since an
+ * operand of `rm` is by definition a deletion target.
+ */
+export function shellDeleteTargets(command: string): string[] {
+  const tokens = tokenizeCommand(command)
+  const targets: string[] = []
+  let collect = false
+
+  for (const token of tokens) {
+    if (SEGMENT_BREAKS.has(token)) {
+      collect = false
+      continue
+    }
+    if (DELETE_COMMANDS.has(token.toLowerCase())) {
+      collect = true
+      continue
+    }
+    if (collect && !isFlag(token)) targets.push(token)
+  }
+  return targets
+}
+
+/**
+ * Check a single extracted path token against a protected path entry,
+ * applying the same three strategies as checkPathProtection (glob on
+ * basename, directory segment-boundary, literal substring).
+ */
+function pathTokenMatches(token: string, protPath: string, home: string): boolean {
+  if (!token) return false
+  if (isGlobPattern(protPath)) return globToRegex(protPath).test(basename(token))
+  const expanded = protPath.replace('~', home)
+  if (protPath.endsWith('/')) return dirPatternMatches(token, protPath, home)
+  return token.includes(expanded) || token.includes(protPath)
+}
 
 /**
  * Check if a path reference appears in the command. Expands `~` and checks
- * both the raw and expanded forms. For glob-pattern protected paths,
+ * both the raw and expanded forms. Used for zeroAccess enforcement, where
+ * any mention of the path is significant.
+ * For glob-pattern protected paths,
  * extracts all path-like tokens from the command and matches basenames.
  * For directory patterns, matches on path-segment boundaries within the
  * command tokens, so `~/logout/x` does not match `out/`.
@@ -633,28 +782,23 @@ function commandReferencesPath(command: string, protPath: string): boolean {
 
 /**
  * Check if a shell command performs a write operation on a specific path.
- * Returns true if any write operator is detected AND the protected path
- * appears in the command.
+ * True only when the path appears among the actual write destinations of the
+ * command (redirection targets, tee/dd of= files, operands of commands whose
+ * arguments are write destinations).
  */
 export function isShellWrite(command: string, protPath: string): boolean {
-  if (!commandReferencesPath(command, protPath)) return false
-  for (const op of SHELL_WRITE_OPS) {
-    if (op.test(command)) return true
-  }
-  return false
+  const home = process.env.HOME || ''
+  return shellWriteTargets(command).some((t) => pathTokenMatches(t, protPath, home))
 }
 
 /**
  * Check if a shell command performs a delete operation on a specific path.
- * Returns true if any delete operator is detected AND the protected path
- * appears in the command.
+ * True only when the path appears among the actual delete targets (operands
+ * of rm, unlink, rmdir, shred, ...).
  */
 export function isShellDelete(command: string, protPath: string): boolean {
-  if (!commandReferencesPath(command, protPath)) return false
-  for (const op of SHELL_DELETE_OPS) {
-    if (op.test(command)) return true
-  }
-  return false
+  const home = process.env.HOME || ''
+  return shellDeleteTargets(command).some((t) => pathTokenMatches(t, protPath, home))
 }
 
 /**
